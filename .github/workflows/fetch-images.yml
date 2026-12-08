@@ -1,0 +1,53 @@
+name: Auto Fetch Product Images
+
+on:
+  push:
+    paths:
+      - "inventory.csv"
+      - "Inventory.csv"
+  schedule:
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+    inputs:
+      max_new:
+        description: "이번 실행에서 새로 수집할 최대 품번 수"
+        required: false
+        default: "150"
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-images:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Python 환경 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 폴백 검색 라이브러리 설치
+        run: pip install --quiet duckduckgo-search
+
+      - name: 신규 품번 이미지 자동 수집
+        env:
+          MAX_NEW_PER_RUN: ${{ github.event.inputs.max_new || '120' }}
+          REQUEST_DELAY_SEC: "1.0"
+        run: python scripts/fetch_images.py
+
+      - name: images.json 자동 커밋 및 푸시
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          if [ -f images.json ]; then
+            git add images.json
+            if ! git diff --staged --quiet; then
+              git commit -m "chore: update product images.json [skip ci]"
+              git push
+            else
+              echo "변경된 이미지가 없습니다."
+            fi
+          fi
