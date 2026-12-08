@@ -62,6 +62,56 @@
     <!-- Toast Notification -->
     <div id="toastNotification" class="fixed bottom-5 right-5 bg-gray-900 text-white text-xs font-bold px-4 py-2.5 rounded-lg shadow-lg z-50 hidden transition-opacity duration-200"></div>
 
+    <!-- 이미지 URL 수동 등록/수정 모달 (Firebase 실시간 공유) -->
+    <div id="imageEditModal" class="fixed inset-0 bg-black/60 z-[100] hidden items-center justify-center p-4" onclick="closeImageModal()">
+        <div class="bg-white rounded-xl shadow-2xl max-w-md w-full p-5 space-y-4" onclick="event.stopPropagation();">
+            <div class="flex items-center justify-between border-b border-gray-100 pb-3">
+                <div>
+                    <h3 class="text-sm font-black text-gray-900 flex items-center gap-1.5">
+                        <i class="fa-solid fa-image text-blue-600"></i>상품 이미지 수동 등록 / 수정
+                    </h3>
+                    <p id="imgModalSubtitle" class="text-[11px] text-gray-500 font-mono mt-0.5"></p>
+                </div>
+                <button type="button" onclick="closeImageModal()" class="text-gray-400 hover:text-gray-700 p-1">
+                    <i class="fa-solid fa-xmark text-base"></i>
+                </button>
+            </div>
+
+            <div class="bg-gray-50 rounded-lg border border-gray-200 h-40 flex items-center justify-center overflow-hidden relative">
+                <img id="imgModalPreview" src="" alt="미리보기" class="w-full h-full object-contain hidden">
+                <div id="imgModalPreviewEmpty" class="text-center text-gray-400 text-xs">
+                    <i class="fa-regular fa-image text-2xl mb-1 block"></i>
+                    이미지 URL을 붙여넣으면 미리보기가 표시됩니다.
+                </div>
+            </div>
+
+            <div class="space-y-2">
+                <div class="flex items-center justify-between">
+                    <label for="imgModalUrlInput" class="text-xs font-bold text-gray-700">이미지 주소 (URL)</label>
+                    <a id="imgModalGoogleLink" href="#" target="_blank" class="text-[11px] text-blue-600 hover:underline font-semibold flex items-center gap-1">
+                        <i class="fa-solid fa-magnifying-glass text-[10px]"></i>구글에서 이미지 찾기
+                    </a>
+                </div>
+                <input type="url" id="imgModalUrlInput" oninput="previewModalImage(this.value)" placeholder="https://... (구글 이미지 우클릭 → 이미지 주소 복사)" class="w-full px-3 py-2 border border-gray-300 rounded-md text-xs focus:outline-none focus:ring-2 focus:ring-black">
+                <p class="text-[10px] text-gray-400">저장 시 모든 팀원(PC/모바일) 화면에 즉시 반영됩니다.</p>
+            </div>
+
+            <div class="flex items-center justify-between pt-2 border-t border-gray-100 gap-2">
+                <button type="button" onclick="resetCustomImage()" class="px-3 py-2 rounded-md border border-red-200 bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold transition">
+                    <i class="fa-solid fa-trash-can mr-1"></i>수동 이미지 삭제
+                </button>
+                <div class="flex items-center gap-1.5">
+                    <button type="button" onclick="closeImageModal()" class="px-3 py-2 rounded-md border border-gray-200 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold transition">
+                        취소
+                    </button>
+                    <button type="button" onclick="saveCustomImage()" class="px-4 py-2 rounded-md bg-black hover:bg-gray-800 text-white text-xs font-bold transition shadow-sm">
+                        저장하기
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <main class="max-w-7xl mx-auto p-4 md:p-6 space-y-5">
 
         <!-- Summary Metrics Dashboard (5단 지표) -->
@@ -429,125 +479,25 @@
         let sinsaStockBySkuMap = {};
         let sinsaStockByCompareKeyMap = {};
         let eslRepCodeMap = {};
-
-        // 모바일 WebSocket 지연/차단 시 Firebase REST API로 직접 저장하는 안전 폴백 함수
-        async function saveFirebaseRest(path, value) {
-            if (!firebaseConfig || !firebaseConfig.databaseURL || isDemoMode) return false;
-            const url = `${firebaseConfig.databaseURL.replace(/\/$/, '')}/${path}.json`;
-            try {
-                const res = await fetch(url, {
-                    method: value === null ? 'DELETE' : 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: value === null ? undefined : JSON.stringify(value)
-                });
-                return res.ok;
-            } catch (e) {
-                console.error('Firebase REST 저장 실패:', e);
-                return false;
-            }
-        }
-
-        try {
-            firebase.initializeApp(firebaseConfig);
-            db = firebase.database();
-            isFirebaseActive = true;
-
-            // 모바일 백그라운드 복귀/네트워크 전환 시 실시간 연결 상태 감지
-            db.ref('.info/connected').on('value', (snap) => {
-                isFirebaseConnected = !!snap.val();
-                const cloudEl = document.getElementById('cloudIndicator');
-                if (!cloudEl) return;
-                if (isFirebaseConnected) {
-                    cloudEl.innerHTML = '<span class="text-emerald-400 font-bold">🟢 실시간 클라우드 연동 완료</span>';
-                } else {
-                    cloudEl.innerHTML = '<span class="text-amber-400 font-bold">🟠 클라우드 재연결 중...</span>';
-                }
-            });
-
-            // 모바일 화면 복귀 또는 온라인 전환 시 끊어진 소켓 즉시 복구
-            document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible' && db && !isFirebaseConnected) {
-                    try { db.goOnline(); } catch (e) {}
-                }
-            });
-            window.addEventListener('online', () => {
-                if (db) {
-                    try { db.goOnline(); } catch (e) {}
-                }
-            });
-
-            // [버그 수정] 새로고침 시 localStorage의 오래된 값이 Firebase를 덮어쓰는 레거시 마이그레이션을 제거하고,
-            // 클라우드(Firebase) 데이터를 단일 기준(Source of Truth)으로 사용합니다.
-            db.ref('rcmt_dp_status').on('value', (snapshot) => {
-                const val = snapshot.val() || {};
-                rawDpFirebaseVal = val;
-                dpMap = {};
-                // 1차: 레거시 슬래시(/) 중첩 객체 평탄화 (낮은 우선순위)
-                for (const k in val) {
-                    if (val[k] && typeof val[k] === 'object') {
-                        for (const subK in val[k]) {
-                            dpMap[`${k}_${subK}`] = val[k][subK];
-                            dpMap[`${k}/${subK}`] = val[k][subK];
-                        }
-                    }
-                }
-                // 2차: 최신 단일 키 반영 (높은 우선순위로 덮어쓰기)
-                for (const k in val) {
-                    if (!val[k] || typeof val[k] !== 'object') {
-                        dpMap[k] = val[k];
-                    }
-                }
-                isDpLoaded = true;
-                cleanupZeroStockSinsaItems();
-                applyFiltersAndRender(true);
-            });
-
-            db.ref('rcmt_location').on('value', (snapshot) => {
-                const val = snapshot.val() || {};
-                rawLocationFirebaseVal = val;
-                locationMap = {};
-                // 1차: 레거시 슬래시(/) 중첩 객체 평탄화 (낮은 우선순위)
-                for (const k in val) {
-                    if (val[k] && typeof val[k] === 'object') {
-                        for (const subK in val[k]) {
-                            locationMap[`${k}_${subK}`] = val[k][subK];
-                            locationMap[`${k}/${subK}`] = val[k][subK];
-                        }
-                    }
-                }
-                // 2차: 최신 단일 키 반영 (높은 우선순위로 덮어쓰기)
-                for (const k in val) {
-                    if (!val[k] || typeof val[k] !== 'object') {
-                        locationMap[k] = val[k];
-                    }
-                }
+        let autoImageMap = {};      // GitHub Actions가 자동 수집한 images.json 맵
+        let customImageMap = {};    // 팀원이 수동 수정한 Firebase rcmt_custom_images 맵
+        let activeImageModalSku = '';
+// ... existing code ... -->
                 isLocationLoaded = true;
                 cleanupZeroStockSinsaItems();
                 applyFiltersAndRender(true);
             });
 
-            db.ref('rcmt_location').on('value', (snapshot) => {
+            // 팀원 수동 수정 이미지 실시간 동기화
+            db.ref('rcmt_custom_images').on('value', (snapshot) => {
                 const val = snapshot.val() || {};
-                rawLocationFirebaseVal = val;
-                locationMap = {};
-                // 1차: 레거시 슬래시(/) 중첩 객체 평탄화 (낮은 우선순위)
+                customImageMap = {};
                 for (const k in val) {
-                    if (val[k] && typeof val[k] === 'object') {
-                        for (const subK in val[k]) {
-                            locationMap[`${k}_${subK}`] = val[k][subK];
-                            locationMap[`${k}/${subK}`] = val[k][subK];
-                        }
+                    if (typeof val[k] === 'string' && val[k].trim()) {
+                        customImageMap[k] = val[k].trim();
                     }
                 }
-                // 2차: 최신 단일 키 반영 (높은 우선순위로 덮어쓰기)
-                for (const k in val) {
-                    if (!val[k] || typeof val[k] !== 'object') {
-                        locationMap[k] = val[k];
-                    }
-                }
-                isLocationLoaded = true;
-                cleanupZeroStockSinsaItems();
-                applyFiltersAndRender();
+                applyFiltersAndRender(true);
             });
 
         } catch (e) {
@@ -1008,81 +958,147 @@
             }
         }
 
-        function toggleDpStatus(sku, event) {
-            if (event) event.stopPropagation();
-            if (!sku) return;
-            const current = getItemDpStatus(sku);
-            const nextState = current === 'DP' ? 'NONE' : 'DP';
-            updateDpStatus(sku, nextState, event);
+        // 상품 이미지 최종 URL 해석 (우선순위: 수동 등록 > CSV 이미지열 > GitHub Actions 자동 수집 images.json)
+        function getResolvedImageUrl(item) {
+            if (!item) return '';
+            const sku = item.sku || '';
+            const formatted = formatSku(sku);
+            const safeKey = toSafeFirebaseKey(formatted || sku);
+            const cmpKey = normalizeSkuCompareKey(sku);
+
+            const customUrl = customImageMap[safeKey] || customImageMap[formatted] || customImageMap[sku] || '';
+            if (customUrl) return customUrl;
+
+            if (item.imageUrl) return item.imageUrl;
+
+            return autoImageMap[formatted] || autoImageMap[sku] || autoImageMap[safeKey] || (cmpKey ? autoImageMap[cmpKey] : '') || '';
         }
 
-        function updateLocation(sku, newLoc, event) {
+        function openImageModal(sku, name, event) {
             if (event) event.stopPropagation();
             if (!sku) return;
+            activeImageModalSku = sku;
 
-            const val = String(newLoc || '').trim();
-            if (isInventoryLoaded && getSinsaTotalStock(sku) <= 0 && val !== '') {
-                showToast("신사점 재고가 0인 품목은 적재 위치를 등록할 수 없습니다.");
-                applyFiltersAndRender();
+            const modal = document.getElementById('imageEditModal');
+            const subtitle = document.getElementById('imgModalSubtitle');
+            const input = document.getElementById('imgModalUrlInput');
+            const googleLink = document.getElementById('imgModalGoogleLink');
+
+            if (subtitle) subtitle.textContent = `${sku} · ${name || ''}`;
+            if (googleLink) {
+                googleLink.href = `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(sku)}`;
+            }
+
+            const existingUrl = getResolvedImageUrl({ sku: sku, imageUrl: '' });
+            if (input) input.value = existingUrl;
+            previewModalImage(existingUrl);
+
+            if (modal) {
+                modal.classList.remove('hidden');
+                modal.classList.add('flex');
+            }
+        }
+
+        function closeImageModal() {
+            const modal = document.getElementById('imageEditModal');
+            if (modal) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            }
+            activeImageModalSku = '';
+        }
+
+        function previewModalImage(url) {
+            const img = document.getElementById('imgModalPreview');
+            const empty = document.getElementById('imgModalPreviewEmpty');
+            const trimmed = String(url || '').trim();
+            if (!img || !empty) return;
+
+            if (trimmed && /^https?:\/\//i.test(trimmed)) {
+                img.src = trimmed;
+                img.classList.remove('hidden');
+                empty.classList.add('hidden');
+                img.onerror = () => {
+                    img.classList.add('hidden');
+                    empty.classList.remove('hidden');
+                };
+            } else {
+                img.src = '';
+                img.classList.add('hidden');
+                empty.classList.remove('hidden');
+            }
+        }
+
+        async function saveCustomImage() {
+            const input = document.getElementById('imgModalUrlInput');
+            const url = String(input ? input.value : '').trim();
+            const sku = activeImageModalSku;
+            if (!sku) return;
+
+            if (!url || !/^https?:\/\//i.test(url)) {
+                showToast('올바른 이미지 URL(https://...)을 입력해주세요.');
                 return;
             }
 
             const formattedSku = formatSku(sku);
             const safeSkuKey = toSafeFirebaseKey(formattedSku || sku);
-            const safeNoHyphenKey = toSafeFirebaseKey(String(formattedSku || sku).replace(/[-/\s]/g, ''));
-            const targetCmpKey = normalizeSkuCompareKey(sku);
-
-            locationMap[sku] = val;
-            locationMap[formattedSku] = val;
-            locationMap[safeSkuKey] = val;
-            if (safeNoHyphenKey) locationMap[safeNoHyphenKey] = val;
+            customImageMap[safeSkuKey] = url;
+            closeImageModal();
+            applyFiltersAndRender(true);
 
             if (isFirebaseActive && db && !isDemoMode) {
-                const updates = {};
-                // Firebase에 남아있는 동일 품번의 레거시/중첩/별칭 키들을 찾아 모두 정리
-                for (const k in rawLocationFirebaseVal) {
-                    const entry = rawLocationFirebaseVal[k];
-                    if (entry && typeof entry === 'object') {
-                        for (const subK in entry) {
-                            const slashKey = `${k}/${subK}`;
-                            if (normalizeSkuCompareKey(slashKey) === targetCmpKey) {
-                                updates[slashKey] = null;
-                                delete locationMap[slashKey];
-                                delete locationMap[`${k}_${subK}`];
-                            }
-                        }
-                    } else if (normalizeSkuCompareKey(k) === targetCmpKey && k !== safeSkuKey) {
-                        updates[k] = null;
-                        delete locationMap[k];
-                    }
-                }
-
-                if (val) {
-                    updates[safeSkuKey] = val;
-                    if (safeNoHyphenKey && safeNoHyphenKey !== safeSkuKey) {
-                        updates[safeNoHyphenKey] = null;
-                    }
-                } else {
-                    updates[safeSkuKey] = null;
-                    if (safeNoHyphenKey && safeNoHyphenKey !== safeSkuKey) {
-                        updates[safeNoHyphenKey] = null;
-                    }
-                }
-
-                db.ref('rcmt_location').update(updates, (err) => {
-                    if (err) {
-                        console.error('적재 위치 클라우드 저장 실패:', err);
-                        showToast('적재 위치 저장에 실패했습니다. 네트워크를 확인해주세요.');
-                    }
-                });
-            } else {
-                if (!isDemoMode) {
+                let saved = false;
+                if (isFirebaseConnected) {
                     try {
-                        localStorage.setItem('rcmt_location', JSON.stringify(locationMap));
+                        await new Promise((resolve, reject) => {
+                            const timer = setTimeout(() => reject(new Error('timeout')), 3500);
+                            db.ref('rcmt_custom_images/' + safeSkuKey).set(url)
+                              .then(() => { clearTimeout(timer); resolve(); })
+                              .catch((err) => { clearTimeout(timer); reject(err); });
+                        });
+                        saved = true;
                     } catch (e) {}
                 }
-                applyFiltersAndRender();
+                if (!saved) {
+                    saved = await saveFirebaseRest('rcmt_custom_images/' + encodeURIComponent(safeSkuKey), url);
+                }
+                showToast(saved ? `✅ ${formattedSku} 이미지 저장 완료` : '⚠️ 이미지 저장 실패: 네트워크를 확인해주세요.');
+            } else {
+                showToast(`✅ ${formattedSku} 이미지 변경 완료`);
             }
+        }
+
+        async function resetCustomImage() {
+            const sku = activeImageModalSku;
+            if (!sku) return;
+            const formattedSku = formatSku(sku);
+            const safeSkuKey = toSafeFirebaseKey(formattedSku || sku);
+
+            delete customImageMap[safeSkuKey];
+            closeImageModal();
+            applyFiltersAndRender(true);
+
+            if (isFirebaseActive && db && !isDemoMode) {
+                let removed = false;
+                if (isFirebaseConnected) {
+                    try {
+                        await db.ref('rcmt_custom_images/' + safeSkuKey).remove();
+                        removed = true;
+                    } catch (e) {}
+                }
+                if (!removed) {
+                    await saveFirebaseRest('rcmt_custom_images/' + encodeURIComponent(safeSkuKey), null);
+                }
+            }
+            showToast(`🗑️ ${formattedSku} 수동 이미지 초기화 완료`);
+        }
+
+        // 자동 수집 이미지가 깨졌을 때 구글 검색 UI로 자연스럽게 전환
+        function handleCardImageError(imgEl) {
+            if (!imgEl) return;
+            imgEl.classList.add('hidden');
+            const fallback = imgEl.nextElementSibling;
+            if (fallback) fallback.classList.remove('hidden');
         }
 
         function getItemLocation(sku) {
@@ -2432,6 +2448,9 @@
             const googleSearchUrl = `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(item.sku || item.name || '')}`;
             const wosHtml = getWosBadgeHtml(item.totalStock, item.totalSales, item.wos);
             const eslRepCode = getEslRepInternalCode(item.sku);
+            const resolvedImgUrl = getResolvedImageUrl(item);
+            const safeSkuJs = String(item.sku || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+            const safeNameJs = String(item.name || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
             
             const itemDpStatus = getItemDpStatus(item.sku);
             const isItemDp = itemDpStatus === 'DP';
@@ -2529,28 +2548,28 @@
                             <span class="bg-red-100 text-red-600 text-[10px] font-extrabold px-1.5 py-0.2 rounded border border-red-200">${item.promo.discountRate}% OFF</span>
                         </div>
                         ${isCouponDuplicateProhibited ? '<p class="text-[9px] text-amber-700 font-bold mt-0.5"><i class="fa-solid fa-triangle-exclamation mr-0.5"></i>신규/생일 쿠폰 중복 불가</p>' : ''}
-                    </div>`;
-                } else {
-                    priceDisplayHtml = `
-                    <div class="text-right whitespace-nowrap">
-                        <p class="font-black text-sm text-gray-900">₩${item.price.toLocaleString()}</p>
-                        ${item.promo ? '<span class="text-[9px] text-indigo-600 font-bold bg-indigo-50 px-1 py-0.2 rounded border border-indigo-200 block mt-0.5">쿠폰 프로모션 대상</span>' : ''}
-                        ${isCouponDuplicateProhibited ? '<p class="text-[9px] text-amber-700 font-bold mt-0.5"><i class="fa-solid fa-triangle-exclamation mr-0.5"></i>신규/생일 쿠폰 중복 불가</p>' : ''}
-                    </div>`;
-                }
-            }
-
-            const imageArea = item.imageUrl
-                ? `<img src="${item.imageUrl}" loading="lazy" class="w-full h-36 object-cover rounded-t-lg bg-gray-50" alt="${item.name}">`
-                : `<div class="w-full h-36 bg-gray-50 rounded-t-lg flex items-center justify-start pl-5 sm:pl-6 p-3 border-b border-gray-100 relative">
-                    <div class="flex flex-col items-center justify-center text-center w-24 sm:w-28">
+            const fallbackImageBox = `
+                <div class="w-full h-36 bg-gray-50 rounded-t-lg flex items-center justify-start pl-5 sm:pl-6 p-3 border-b border-gray-100 relative ${resolvedImgUrl ? 'hidden' : ''}">
+                    <div class="flex flex-col items-center justify-center text-center w-28 sm:w-32">
                         <i class="fa-solid fa-shirt text-2xl text-gray-300 mb-1"></i>
                         <span class="text-[10px] text-gray-400 font-medium leading-tight">이미지 미등록</span>
-                        <a href="${googleSearchUrl}" target="_blank" onclick="event.stopPropagation();" class="mt-1.5 text-[10px] bg-white border border-gray-300 text-gray-700 px-2.5 py-0.5 rounded shadow-sm hover:bg-gray-100 transition flex items-center gap-1 font-semibold">
-                            <i class="fa-solid fa-magnifying-glass text-[9px]"></i>구글 검색
-                        </a>
+                        <div class="mt-1.5 flex items-center gap-1">
+                            <a href="${googleSearchUrl}" target="_blank" onclick="event.stopPropagation();" class="text-[10px] bg-white border border-gray-300 text-gray-700 px-2 py-0.5 rounded shadow-sm hover:bg-gray-100 transition flex items-center gap-1 font-semibold">
+                                <i class="fa-solid fa-magnifying-glass text-[9px]"></i>구글
+                            </a>
+                            <button type="button" onclick="openImageModal('${safeSkuJs}', '${safeNameJs}', event)" class="text-[10px] bg-white border border-blue-300 text-blue-700 px-2 py-0.5 rounded shadow-sm hover:bg-blue-50 transition flex items-center gap-1 font-semibold" title="이미지 주소(URL) 직접 등록">
+                                <i class="fa-solid fa-camera text-[9px]"></i>등록
+                            </button>
+                        </div>
                     </div>
-                   </div>`;
+                </div>`;
+
+            const imageArea = resolvedImgUrl
+                ? `<div class="w-full h-36 bg-white rounded-t-lg border-b border-gray-100 relative overflow-hidden">
+                        <img src="${resolvedImgUrl}" loading="lazy" referrerpolicy="no-referrer" onerror="handleCardImageError(this)" class="w-full h-full object-contain p-2 bg-white" alt="${item.name}">
+                        ${fallbackImageBox}
+                   </div>`
+                : fallbackImageBox;
 
             const sizeBadgesHtml = item.sizeList.map(s => {
                 const isSoldOut = s.stock === 0;
@@ -2613,7 +2632,10 @@
                         </div>
                         ${dpSelectorHtml}
                         ${promoBadgeTop}
-                        ${item.hasAnyPosMissing ? '<span class="absolute bottom-2 left-2 bg-black/80 text-white text-[9px] px-1.5 py-0.5 rounded font-bold shadow z-10">POS 미등록 포함</span>' : ''}
+                        <div class="absolute bottom-2 left-2 flex items-center gap-1 z-20" onclick="event.stopPropagation();" ontouchstart="event.stopPropagation();">
+                            ${item.hasAnyPosMissing ? '<span class="bg-black/80 text-white text-[9px] px-1.5 py-0.5 rounded font-bold shadow">POS 미등록 포함</span>' : ''}
+                            ${resolvedImgUrl ? `<button type="button" onclick="openImageModal('${safeSkuJs}', '${safeNameJs}', event)" title="이미지 URL 수정/교체" class="bg-white/90 hover:bg-black hover:text-white text-gray-700 border border-gray-300 text-[9px] px-1.5 py-0.5 rounded font-bold shadow transition flex items-center gap-0.5"><i class="fa-solid fa-camera text-[8px]"></i>수정</button>` : ''}
+                        </div>
                         ${locationSelectorHtml}
                     </div>
 
@@ -3199,37 +3221,38 @@
                 { 품번: '001-LOAM-M', 품명: '001A', 소비자가: '399000', 품목소분류: '신발(노다)', 카테고리2: '신발', 실루엣: '트레일', 성별: '남성', 규격: '260', '매장(신사동)': '2', '매장(부산)': '0', POS바코드: '880000100101' },
                 { 품번: '001A-ALMOND-M', 품명: '001A', 소비자가: '399000', 품목소분류: '신발(노다)', 카테고리2: '신발', 실루엣: '트레일', 성별: '남성', 규격: '270', '매장(신사동)': '8', '매장(부산)': '8', POS바코드: '880000100102' },
                 { 품번: 'HJ4165-010', 품명: '드라이 핏 런 에너지 마일러 탱크 탑', 소비자가: '55000', 품목소분류: '의류(나이키)', 카테고리2: '의류', 실루엣: '싱글렛/탱크', 성별: '남성', 규격: 'M', '매장(신사동)': '5', '매장(부산)': '3', POS바코드: '880000100201' },
-                { 품번: 'JH6206', 품명: '아디제로 EVO SL', 소비자가: '209000', 품목소분류: '신발(아디다스)', 카테고리2: '신발', 실루엣: '로드', 성별: '남성', 규격: '270', '매장(신사동)': '6', '매장(부산)': '4', POS바코드: '880000100301' },
-                { 품번: 'JP7147', 품명: '아디제로 EVO SL', 소비자가: '209000', 품목소분류: '신발(아디다스)', 카테고리2: '신발', 실루엣: '로드', 성별: '여성', 규격: '240', '매장(신사동)': '0', '매장(부산)': '3', POS바코드: '880000100302' }
-            ];
-            const samplePromotions = [
-                { 품번: 'HJ4165-010', '프로모션 할인': '30%', '프로모션 이름': '매장 전용 할인', '신규/생일': 'X', 시작: '2026-01-01', 종료: '2026-12-31' }
-            ];
-            const sampleSales = [
-                { 품번: 'JH6206', 규격: '270', 수량: '4' },
-                { 품번: 'HJ4165-010', 규격: 'M', 수량: '2' }
-            ];
-            const sampleEsl = [
-                { 품번: '001-LOAM-M', 대표품목여부: '1', 품목내부코드: 'ESL-00101' },
-                { 품번: 'HJ4165-010', 대표품목여부: '1', 품목내부코드: 'ESL-10001' },
-                { 품번: 'JH6206', 대표품목여부: '1', 품목내부코드: 'ESL-10006' }
-            ];
-
-            processEslData(sampleEsl);
-            processPromotionData(samplePromotions);
-            processInventoryData(sampleInventory);
-            processSalesData(sampleSales);
-
-            if (statusIndicator) {
-                statusIndicator.innerHTML = '🧪 미리보기 샘플 모드 (CSV 미연동 · 실제 DB 보호 중)';
-            }
-            if (lastUpdated) {
-                lastUpdated.innerHTML = '샘플 데이터 표시 중';
+        async function loadAutoImagesJson() {
+            if (window.location.protocol === 'blob:' || window.location.protocol === 'about:') return;
+            const paths = ['./images.json', 'images.json'];
+            for (const p of paths) {
+                try {
+                    const res = await fetch(p + '?v=' + Date.now());
+                    if (res && res.ok) {
+                        const data = await res.json();
+                        if (data && typeof data === 'object') {
+                            autoImageMap = {};
+                            Object.keys(data).forEach(k => {
+                                const url = String(data[k] || '').trim();
+                                if (!url) return;
+                                const formatted = formatSku(k);
+                                const cmpKey = normalizeSkuCompareKey(k);
+                                autoImageMap[k] = url;
+                                if (formatted) autoImageMap[formatted] = url;
+                                if (cmpKey) autoImageMap[cmpKey] = url;
+                            });
+                            applyFiltersAndRender(true);
+                            return;
+                        }
+                    }
+                } catch (e) {}
             }
         }
 
         async function loadCsvData() {
             try {
+                // images.json은 백그라운드에서 병렬 로드 (없어도 정상 동작)
+                loadAutoImagesJson();
+
                 const inventoryCsv = await fetchCsvWithFallbacks(['./inventory.csv', 'inventory.csv', './Inventory.csv', 'Inventory.csv']);
                 const salesCsv = await fetchCsvWithFallbacks(['./sales.csv', 'sales.csv']);
                 const promotionCsv = await fetchCsvWithFallbacks(['./promotion.csv', 'promotion.csv', './PROMOTION.csv', 'PROMOTION.csv']);
