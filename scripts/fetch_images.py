@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-RCMT 신사 재고 현황 - 상품 이미지 자동 수집 스크립트
+RCMT 신사 재고 현황 - 구글 이미지 기반 자동 수집 스크립트
 - inventory.csv에서 신사/해운대 보유 재고가 있는 품번(SKU)을 추출합니다.
-- 기존 images.json에 이미 수집된 품번은 건너뛰어(증분 수집) 빠르게 실행됩니다.
-- Bing 이미지 검색(1차) 및 DuckDuckGo 이미지 검색(2차)을 통해 첫 번째 상품 이미지 URL을 수집합니다.
+- 100% 구글 이미지 검색(Serper Google API 우선, 미설정 시 Google 이미지 직접 검색)으로
+  첫 번째 상품 이미지를 수집해 images.json에 저장합니다.
+- FORCE_REFETCH=true 설정 시 이미 수집된 품번도 구글 기준으로 재수집하여 덮어씁니다.
 """
 
 import csv
@@ -20,9 +21,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 INVENTORY_CANDIDATES = ["inventory.csv", "Inventory.csv"]
 IMAGES_JSON_PATH = ROOT_DIR / "images.json"
 
-# 한 번의 GitHub Actions 실행에서 새로 수집할 최대 품번 수 (타임아웃 및 차단 방지)
-MAX_NEW_PER_RUN = int(os.environ.get("MAX_NEW_PER_RUN", "120"))
-REQUEST_DELAY_SEC = float(os.environ.get("REQUEST_DELAY_SEC", "1.0"))
+# 실행 옵션 (GitHub Actions workflow_dispatch 입력값 연동)
+MAX_NEW_PER_RUN = int(os.environ.get("MAX_NEW_PER_RUN", "150"))
+REQUEST_DELAY_SEC = float(os.environ.get("REQUEST_DELAY_SEC", "1.5"))
+FORCE_REFETCH = os.environ.get("FORCE_REFETCH", "false").strip().lower() in ("true", "1", "yes", "y")
+START_OFFSET = int(os.environ.get("START_OFFSET", "0"))
 
 # 상품 이미지로 부적합한 도메인/확장자 필터
 BLOCKED_DOMAINS = (
@@ -34,16 +37,9 @@ BLOCKED_DOMAINS = (
     "pinterest.com",
     "wikimedia.org",
     "wikipedia.org",
+    "gstatic.com/images/branding",
+    "google.com/images/branding",
 )
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-}
 
 
 def clean_val(v: str) -> str:
@@ -118,7 +114,6 @@ def read_csv_rows(csv_path: Path) -> list[dict]:
     if not reader:
         return []
 
-    # 헤더 행 탐색 (HTML의 parseExcelUniversal과 동일 로직)
     header_idx = 0
     for i, row in enumerate(reader[:30]):
         joined = " ".join(str(c).lower() for c in row)
@@ -204,7 +199,6 @@ def extract_active_skus(rows: list[dict]) -> dict[str, dict]:
         if img_key and not sku_info[sku]["csv_img"]:
             sku_info[sku]["csv_img"] = clean_val(row.get(img_key, ""))
 
-    # 신사 또는 해운대 실재고가 1개 이상 있고, CSV에 이미 이미지가 없는 품목만 반환
     return {
         sku: info
         for sku, info in sku_info.items()
@@ -223,59 +217,100 @@ def is_valid_image_url(url: str) -> bool:
     return True
 
 
-def search_image_bing(query: str) -> str:
-    """Bing 이미지 검색 결과에서 첫 번째 유효한 이미지 URL(murl)을 추출합니다."""
-    encoded = urllib.parse.quote_plus(query)
-    url = f"https://www.bing.com/images/search?q={encoded}&form=HDRSC2&first=1"
-    req = urllib.request.Request(url, headers=HEADERS)
+def search_google_serper(query: str) -> str:
+    """SERPER_API_KEY가 설정된 경우 Google Images 공식급 JSON API로 첫 이미지를 조회합니다."""
+    api_key = os.environ.get("SERPER_API_KEY", "").strip()
+    if not api_key:
+        return ""
+    url = "https://google.serper.dev/images"
+    payload = json.dumps({"q": query, "gl": "kr", "hl": "ko", "num": 5}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "X-API-KEY": api_key,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
     try:
         with urllib.request.urlopen(req, timeout=12) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
-        # Bing 이미지 카드의 원본 URL(murl) 정규식 추출
-        candidates = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', html)
-        if not candidates:
-            candidates = re.findall(r'"murl":"(https?://[^"]+)"', html)
-        for cand in candidates[:10]:
-            cleaned = urllib.parse.unquote(cand).replace("\\/", "/")
-            if is_valid_image_url(cleaned):
-                return cleaned
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        for item in data.get("images", [])[:5]:
+            img_url = item.get("imageUrl") or item.get("thumbnailUrl") or ""
+            if is_valid_image_url(img_url):
+                return img_url
     except Exception as e:
-        print(f"  [Bing 오류] {query}: {e}")
+        print(f"  [Google Serper API 오류] {query}: {e}", flush=True)
     return ""
 
 
-def search_image_ddg(query: str) -> str:
-    """duckduckgo_search 패키지가 설치된 경우 폴백 검색을 수행합니다."""
-    try:
-        from duckduckgo_search import DDGS  # type: ignore
+def search_google_direct(query: str) -> str:
+    """구글 이미지 검색 HTML에서 첫 번째 상품 이미지(원본 또는 tbn 썸네일)를 직접 추출합니다."""
+    encoded = urllib.parse.quote_plus(query)
+    endpoints = [
+        (
+            f"https://www.google.com/search?q={encoded}&tbm=isch&hl=ko&gl=kr",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        ),
+        (
+            f"https://www.google.com/search?q={encoded}&tbm=isch&udm=2&hl=ko&gl=kr",
+            "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        ),
+    ]
 
-        with DDGS() as ddgs:
-            results = ddgs.images(query, max_results=5)
-            for r in results:
-                img_url = r.get("image") or r.get("thumbnail") or ""
-                if is_valid_image_url(img_url):
-                    return img_url
-    except Exception:
-        pass
+    for url, ua in endpoints:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": ua,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+                "Cookie": "CONSENT=YES+cb.20210720-07-p0.ko+FX+410",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+
+            # 1) 구글 이미지 페이지 내 원본 고화질 URL 패턴 추출 (["https://...", 높이, 너비])
+            hi_res = re.findall(r'\["(https?://[^"\\]+?\.(?:jpg|jpeg|png|webp)[^"\\]*)",\s*\d+,\s*\d+\]', html, re.IGNORECASE)
+            for cand in hi_res[:10]:
+                cleaned = cand.replace("\\u003d", "=").replace("\\u0026", "&").replace("\\/", "/")
+                if "encrypted-tbn0.gstatic.com" not in cleaned and is_valid_image_url(cleaned):
+                    return cleaned
+
+            # 2) 구글 이미지 썸네일 (encrypted-tbn0.gstatic.com) 추출
+            thumbs = re.findall(r'https://encrypted-tbn0\.gstatic\.com/images\?q=tbn:[^"\'\s<>\\]+', html)
+            for cand in thumbs[:10]:
+                cleaned = cand.replace("&amp;", "&").replace("\\u003d", "=").replace("\\u0026", "&")
+                if is_valid_image_url(cleaned):
+                    return cleaned
+        except Exception as e:
+            print(f"  [Google 직접 검색 오류] {query}: {e}", flush=True)
     return ""
 
 
-def fetch_first_image(sku: str, brand: str, name: str) -> str:
-    # 1차: 품번(SKU) 단독 검색 (나이키/아디다스/살로몬 등은 품번 단독이 가장 정확)
-    img = search_image_bing(sku)
+def fetch_google_first_image(sku: str, brand: str) -> str:
+    """오직 구글 이미지 검색만 사용하여 품번(SKU) 기준 첫 번째 상품 이미지를 가져옵니다."""
+    # 1차: 품번 단독 검색 (Serper API -> Google 직접 검색)
+    img = search_google_serper(sku)
     if img:
         return img
 
-    # 2차: 브랜드 + 품번 검색
+    img = search_google_direct(sku)
+    if img:
+        return img
+
+    # 2차: 브랜드 + 품번 검색 (Serper API -> Google 직접 검색)
     if brand:
-        img = search_image_bing(f"{brand} {sku}")
+        q = f"{brand} {sku}"
+        img = search_google_serper(q)
         if img:
             return img
-
-    # 3차: DuckDuckGo 폴백
-    img = search_image_ddg(sku)
-    if img:
-        return img
+        img = search_google_direct(q)
+        if img:
+            return img
 
     return ""
 
@@ -291,7 +326,7 @@ def save_images_json(images_map: dict[str, str]) -> None:
 def main() -> None:
     csv_path = find_inventory_csv()
     if not csv_path:
-        print("❌ inventory.csv 파일을 찾을 수 없습니다.")
+        print("❌ inventory.csv 파일을 찾을 수 없습니다.", flush=True)
         return
 
     existing_images: dict[str, str] = {}
@@ -303,32 +338,43 @@ def main() -> None:
 
     rows = read_csv_rows(csv_path)
     active_skus = extract_active_skus(rows)
-    missing_skus = [sku for sku in sorted(active_skus.keys()) if sku not in existing_images]
+    all_sorted_skus = sorted(active_skus.keys())
+
+    if FORCE_REFETCH:
+        target_pool = all_sorted_skus[START_OFFSET:]
+        mode_text = f"🔄 전체 구글 재수집 모드 (시작 순번: {START_OFFSET})"
+    else:
+        target_pool = [sku for sku in all_sorted_skus if sku not in existing_images]
+        mode_text = "➕ 신규 미수집 품번만 구글 수집 모드"
+
+    has_serper = bool(os.environ.get("SERPER_API_KEY", "").strip())
+    engine_text = "Google Serper API + Google 직접 검색" if has_serper else "Google 이미지 직접 검색"
 
     print(
-        f"📦 활성 품번: {len(active_skus)}개 | "
-        f"기존 수집 완료: {len(existing_images)}개 | "
-        f"신규 수집 대상: {len(missing_skus)}개"
+        f"🔍 엔진: {engine_text} | {mode_text}\n"
+        f"📦 활성 품번: {len(all_sorted_skus)}개 | "
+        f"기존 저장: {len(existing_images)}개 | "
+        f"이번 대상 풀: {len(target_pool)}개",
+        flush=True,
     )
 
-    if not missing_skus:
-        print("✅ 모든 품번의 이미지가 이미 수집되어 있습니다.")
+    if not target_pool:
+        print("✅ 수집할 품번이 없습니다.", flush=True)
         return
 
-    target_batch = missing_skus[:MAX_NEW_PER_RUN]
-    found_count = 0
+    target_batch = target_pool[:MAX_NEW_PER_RUN]
+    updated_count = 0
 
     for idx, sku in enumerate(target_batch, start=1):
         info = active_skus[sku]
-        print(f"[{idx}/{len(target_batch)}] 검색 중: {sku} ({info['brand']} / {info['name']})")
-        img_url = fetch_first_image(sku, info["brand"], info["name"])
+        print(f"[{idx}/{len(target_batch)}] 구글 검색 중: {sku} ({info['brand']} / {info['name']})", flush=True)
+        img_url = fetch_google_first_image(sku, info["brand"])
         if img_url:
             existing_images[sku] = img_url
-            found_count += 1
-            print(f"  -> ✅ 확보: {img_url[:80]}")
+            updated_count += 1
+            print(f"  -> ✅ 구글 확보: {img_url[:85]}", flush=True)
         else:
-            # 검색 실패 시 빈 문자열로 기록하지 않아 다음 실행 때 재시도 가능
-            print("  -> ⚠️ 이미지 미발견")
+            print("  -> ⚠️ 구글 이미지 미발견", flush=True)
 
         # 20건마다 중간 저장
         if idx % 20 == 0:
@@ -337,7 +383,7 @@ def main() -> None:
         time.sleep(REQUEST_DELAY_SEC)
 
     save_images_json(existing_images)
-    print(f"🎉 완료! 이번에 {found_count}개 이미지 추가 (총 {len(existing_images)}개 저장됨)")
+    print(f"🎉 완료! 이번에 {updated_count}개 구글 이미지 반영 (총 {len(existing_images)}개 저장됨)", flush=True)
 
 
 if __name__ == "__main__":
