@@ -293,22 +293,26 @@ def search_google_direct(query: str) -> str:
 
 def fetch_google_first_image(sku: str, brand: str) -> str:
     """오직 구글 이미지 검색만 사용하여 품번(SKU) 기준 첫 번째 상품 이미지를 가져옵니다."""
-    # 1차: 품번 단독 검색 (Serper API -> Google 직접 검색)
-    img = search_google_serper(sku)
-    if img:
-        return img
+    has_serper = bool(os.environ.get("SERPER_API_KEY", "").strip())
 
+    # Serper API 키가 설정된 경우: 차단 없는 Google API만 사용 (직접 크롤링 429 방지)
+    if has_serper:
+        img = search_google_serper(sku)
+        if img:
+            return img
+        if brand:
+            img = search_google_serper(f"{brand} {sku}")
+            if img:
+                return img
+        return ""
+
+    # API 키 미설정 시: Google 직접 검색 시도
     img = search_google_direct(sku)
     if img:
         return img
 
-    # 2차: 브랜드 + 품번 검색 (Serper API -> Google 직접 검색)
     if brand:
-        q = f"{brand} {sku}"
-        img = search_google_serper(q)
-        if img:
-            return img
-        img = search_google_direct(q)
+        img = search_google_direct(f"{brand} {sku}")
         if img:
             return img
 
@@ -348,7 +352,8 @@ def main() -> None:
         mode_text = "➕ 신규 미수집 품번만 구글 수집 모드"
 
     has_serper = bool(os.environ.get("SERPER_API_KEY", "").strip())
-    engine_text = "Google Serper API + Google 직접 검색" if has_serper else "Google 이미지 직접 검색"
+    engine_text = "Google Serper API (차단 없음·고속)" if has_serper else "Google 이미지 직접 검색"
+    delay_sec = 0.25 if has_serper else REQUEST_DELAY_SEC
 
     print(
         f"🔍 엔진: {engine_text} | {mode_text}\n"
@@ -380,7 +385,7 @@ def main() -> None:
         if idx % 20 == 0:
             save_images_json(existing_images)
 
-        time.sleep(REQUEST_DELAY_SEC)
+        time.sleep(delay_sec)
 
     save_images_json(existing_images)
     print(f"🎉 완료! 이번에 {updated_count}개 구글 이미지 반영 (총 {len(existing_images)}개 저장됨)", flush=True)
