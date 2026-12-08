@@ -10,9 +10,18 @@ on:
   workflow_dispatch:
     inputs:
       max_new:
-        description: "이번 실행에서 새로 수집할 최대 품번 수"
+        description: "이번 실행에서 수집할 최대 품번 수"
         required: false
         default: "150"
+      force_refetch:
+        description: "이미 수집된 품번도 구글 기준으로 재수집 (체크 시 덮어쓰기)"
+        required: false
+        type: boolean
+        default: true
+      start_offset:
+        description: "재수집 시작 순번 (예: 1차=0, 2차=150, 3차=300)"
+        required: false
+        default: "0"
 
 permissions:
   contents: write
@@ -29,13 +38,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: 폴백 검색 라이브러리 설치
-        run: pip install --quiet duckduckgo-search
-
-      - name: 신규 품번 이미지 자동 수집
+      - name: 구글 기반 상품 이미지 수집
         env:
-          MAX_NEW_PER_RUN: ${{ github.event.inputs.max_new || '120' }}
-          REQUEST_DELAY_SEC: "1.0"
+          MAX_NEW_PER_RUN: ${{ github.event.inputs.max_new || '150' }}
+          FORCE_REFETCH: ${{ github.event.inputs.force_refetch || 'false' }}
+          START_OFFSET: ${{ github.event.inputs.start_offset || '0' }}
+          REQUEST_DELAY_SEC: "1.5"
+          SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
         run: python scripts/fetch_images.py
 
       - name: images.json 자동 커밋 및 푸시
@@ -45,7 +54,7 @@ jobs:
           if [ -f images.json ]; then
             git add images.json
             if ! git diff --staged --quiet; then
-              git commit -m "chore: update product images.json [skip ci]"
+              git commit -m "chore: update product images.json (Google) [skip ci]"
               git push
             else
               echo "변경된 이미지가 없습니다."
