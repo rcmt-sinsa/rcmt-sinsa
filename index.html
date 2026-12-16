@@ -483,6 +483,10 @@
         let autoImageMap = {};
         let eslRepCodeMap = {};
 
+        // 저장 직후 Firebase 이전 스냅샷이 화면을 되돌리는(깜빡임/지연) 현상 방지용 버퍼
+        let pendingDpWrites = {};
+        let pendingLocWrites = {};
+
         let rawDpFirebaseVal = {};
         let rawLocationFirebaseVal = {};
         let isInventoryLoaded = false;
@@ -716,7 +720,10 @@
         // 3. SKU/가격/날짜/사이즈/ESL/이미지 헬퍼 함수
         // ==========================================
         function cleanVal(v) {
-            const s = String(v || '').trim();
+            const s = String(v || '')
+                .replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ')
+                .replace(/[\u2010-\u2015\u2212]/g, '-')
+                .trim();
             return s === '-' ? '' : s;
         }
 
@@ -799,6 +806,13 @@
         function getItemLocation(sku) {
             if (!sku) return '';
             if (isInventoryLoaded && getSinsaTotalStock(sku) <= 0) return '';
+            const primaryKey = toSafeFirebaseKey(formatSku(sku));
+            if (pendingLocWrites[primaryKey] && Date.now() - pendingLocWrites[primaryKey].ts < 5000) {
+                return pendingLocWrites[primaryKey].val || '';
+            }
+            if (locationMap[primaryKey] !== undefined && locationMap[primaryKey] !== null) {
+                return String(locationMap[primaryKey]);
+            }
             const aliases = getSkuKeyAliases(sku);
             for (const key of aliases) {
                 if (locationMap[key]) return String(locationMap[key]);
@@ -809,6 +823,13 @@
         function getItemDpStatus(sku) {
             if (!sku) return 'NONE';
             if (isInventoryLoaded && getSinsaTotalStock(sku) <= 0) return 'NONE';
+            const primaryKey = toSafeFirebaseKey(formatSku(sku));
+            if (pendingDpWrites[primaryKey] && Date.now() - pendingDpWrites[primaryKey].ts < 5000) {
+                return pendingDpWrites[primaryKey].status;
+            }
+            if (dpMap[primaryKey] !== undefined && dpMap[primaryKey] !== null) {
+                return normalizeDpValue(dpMap[primaryKey]);
+            }
             const aliases = getSkuKeyAliases(sku);
             for (const key of aliases) {
                 if (dpMap[key] !== undefined && dpMap[key] !== null) {
@@ -963,7 +984,69 @@
             const primaryKey = toSafeFirebaseKey(formatted);
             const dbValue = normStatus === 'DP' ? true : (normStatus === 'SHOWROOM' ? 'SHOWROOM' : null);
 
+            pendingDpWrites[primaryKey] = { status: normStatus, ts: Date.now() };
+            console.log('[DP 변경]', { sku, formatted, primaryKey, normStatus });
+
             // 기존 레거시 별칭 키들도 함께 정리하여 새로고침 시 옛날 상태가 되살아나지 않게 방지
+            const updates = {};
+            const aliases = getSkuKeyAliases(sku);
+            aliases.forEach(k => {
+                if (!k.includes('/') && !k.includes('.') && !k.includes('#') && !k.includes('$') && !k.includes('[') && !k.includes(']')) {
+                    if (k === primaryKey) {
+                        updates[k] = dbValue;
+                    } else if (rawDpFirebaseVal[k] !== undefined) {
+                        updates[k] = null;
+                    }
+                }
+                if (dbValue === null) delete dpMap[k];
+                else dpMap[k] = dbValue;
+            });
+            updates[primaryKey] = dbValue;
+
+            // 슬래시(/) 레거시 중첩 경로 정리
+            if (String(sku).includes('/')) {
+                const parts = String(sku).split('/');
+                if (rawDpFirebaseVal[parts[0]] && typeof rawDpFirebaseVal[parts[0]] === 'object' && rawDpFirebaseVal[parts[0]][parts[1]] !== undefined) {
+                    updates[`${parts[0]}/${parts[1]}`] = null;
+                }
+            }
+
+            applyFiltersAndRender(true);
+
+            const statusKor = normStatus === 'DP' ? 'DP' : (normStatus === 'SHOWROOM' ? '쇼룸' : '미진열');
+            if (isFirebaseActive && db && !isDemoMode) {
+                try {
+                    await saveFirebaseNodeReliable('rcmt_dp_status', updates, primaryKey, dbValue);
+                    showToast(`✅ [${formatted}] ${statusKor} 저장 완료`);
+                } catch (err) {
+                    delete pendingDpWrites[primaryKey];
+                    console.error('DP 저장 실패:', err);
+                    showToast(`⚠️ 저장 실패 (네트워크 확인 후 다시 시도)`);
+                    applyFiltersAndRender(true);
+                }
+            } else {
+                showToast(`✅ [${formatted}] ${statusKor} 적용됨`);
+            }
+        }
+
+        async function updateLocation(sku, newLoc, event) {
+            if (event) event.stopPropagation();
+            if (!sku) return;
+
+            const val = String(newLoc || '').trim();
+            if (isInventoryLoaded && getSinsaTotalStock(sku) <= 0 && val !== '') {
+                showToast("신사점 재고가 0인 품목은 적재 위치를 등록할 수 없습니다.");
+                applyFiltersAndRender(true);
+                return;
+            }
+
+            const formatted = formatSku(sku);
+            const primaryKey = toSafeFirebaseKey(formatted);
+            const dbValue = val ? val : null;
+
+            pendingLocWrites[primaryKey] = { val: val, ts: Date.now() };
+            console.log('[위치 변경]', { sku, formatted, primaryKey, val });
+
             const updates = {};
             const aliases = getSkuKeyAliases(sku);
             aliases.forEach(k => {
@@ -1048,8 +1131,10 @@
                     await saveFirebaseNodeReliable('rcmt_location', updates, primaryKey, dbValue);
                     showToast(`📍 [${formatted}] ${locLabel} 저장 완료`);
                 } catch (err) {
+                    delete pendingLocWrites[primaryKey];
                     console.error('위치 저장 실패:', err);
                     showToast(`⚠️ 위치 저장 실패 (네트워크 확인)`);
+                    applyFiltersAndRender(true);
                 }
             } else {
                 showToast(`📍 [${formatted}] ${locLabel} 적용됨`);
