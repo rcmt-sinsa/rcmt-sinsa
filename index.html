@@ -684,6 +684,310 @@
         }
 
         // ==========================================
+        // 2. 상태 변수 및 DOM 요소 참조
+        // ==========================================
+        let rawInventory = [];
+        let rawPromotions = [];
+        let globalNameColorMap = {};
+        let salesMap = {};
+        let filteredData = [];
+        let groupedData = [];
+
+        let isPromotionOnly = false;
+        let isPosMissingOnly = false;
+        let isDpOnly = false;
+        let isShowroomOnly = false;
+        let isDpLowStockOnly = false;
+        let isDpMissingOnly = false;
+
+        let selectedLocation = '';
+        let selectedPromotion = [];
+        let selectedDiscountBand = [];
+        let selectedBrand = [];
+        let selectedBiz = [];
+        let selectedSilhouette = [];
+        let selectedGender = [];
+        let selectedSizeDisplay = [];
+
+        let viewMode = 'grid';
+        let sortBy = 'name_asc';
+        const HIGH_HEAT_THRESHOLD = 3;
+        let serverDateStr = '';
+
+        const GRID_PAGE_SIZE = 32;
+        const TABLE_PAGE_SIZE = 50;
+        let currentGridLimit = GRID_PAGE_SIZE;
+        let currentTableLimit = TABLE_PAGE_SIZE;
+
+        const statusIndicator = document.getElementById('statusIndicator');
+        const lastUpdated = document.getElementById('lastUpdated');
+        const searchInput = document.getElementById('searchInput');
+        const searchBtn = document.getElementById('searchBtn');
+        const togglePromotion = document.getElementById('togglePromotion');
+        const togglePosMissing = document.getElementById('togglePosMissing');
+        const toggleDpOnly = document.getElementById('toggleDpOnly');
+        const toggleShowroomOnly = document.getElementById('toggleShowroomOnly');
+        const toggleDpLowStock = document.getElementById('toggleDpLowStock');
+        const toggleDpMissing = document.getElementById('toggleDpMissing');
+        const resetFiltersBtn = document.getElementById('resetFiltersBtn');
+        const clearFilterBtn = document.getElementById('clearFilterBtn');
+        const sortBySelect = document.getElementById('sortBySelect');
+
+        const excelDropdownContainer = document.getElementById('excelDropdownContainer');
+        const excelDropdownToggle = document.getElementById('excelDropdownToggle');
+        const excelDropdownMenu = document.getElementById('excelDropdownMenu');
+        const exportExcelBtn = document.getElementById('exportExcelBtn');
+        const exportPromoExcelBtn = document.getElementById('exportPromoExcelBtn');
+        const exportDpExcelBtn = document.getElementById('exportDpExcelBtn');
+        const exportShowroomExcelBtn = document.getElementById('exportShowroomExcelBtn');
+        const exportUnDpExcelBtn = document.getElementById('exportUnDpExcelBtn');
+        const exportRestockExcelBtn = document.getElementById('exportRestockExcelBtn');
+
+        const metricsSection = document.getElementById('metricsSection');
+        const metricTotalItems = document.getElementById('metricTotalItems');
+        const metricTotalStock = document.getElementById('metricTotalStock');
+        const metricTotalBusanStock = document.getElementById('metricTotalBusanStock');
+        const metricTotalSales = document.getElementById('metricTotalSales');
+        const metricHighHeat = document.getElementById('metricHighHeat');
+
+        const gridView = document.getElementById('gridView');
+        const gridSentinel = document.getElementById('gridSentinel');
+        const tableView = document.getElementById('tableView');
+        const inventoryTbody = document.getElementById('inventoryTbody');
+        const tableSentinel = document.getElementById('tableSentinel');
+        const resultCount = document.getElementById('resultCount');
+        const detailCount = document.getElementById('detailCount');
+
+        const viewGridBtn = document.getElementById('viewGridBtn');
+        const viewTableBtn = document.getElementById('viewTableBtn');
+
+        // ==========================================
+        // 3. SKU 정규화, 상태 조회 헬퍼 및 0재고 자동 리셋
+        // ==========================================
+        function cleanVal(v) {
+            const s = String(v || '')
+                .replace(/[\u200B-\u200D\uFEFF]/g, '')
+                .replace(/[\u2010-\u2015\u2212]/g, '-')
+                .trim();
+            return s === '-' ? '' : s;
+        }
+
+        function restoreCorruptedSku(sku) {
+            if (!sku) return '';
+            let s = String(sku).trim().toUpperCase();
+
+            const mSci = s.match(/^(\d+)\.?(\d*)E\+?(\d+)$/i);
+            if (mSci) {
+                const digits = mSci[1] + mSci[2];
+                const exp = parseInt(mSci[3], 10) - mSci[2].length;
+                if (digits.length >= 7) {
+                    const model = digits.slice(0, 6);
+                    const width = digits.slice(6, 7);
+                    return `${model}${width}E${String(exp).padStart(3, '0')}`;
+                }
+            }
+
+            if (/^\d{20,}$/.test(s)) {
+                const v = parseFloat(s);
+                if (isFinite(v) && v > 0) {
+                    const exp = Math.floor(Math.log10(v));
+                    const base = Math.round(v / Math.pow(10, exp - 6));
+                    const colorExp = exp - 6;
+                    const baseStr = String(base);
+                    if (baseStr.length >= 7) {
+                        const model = baseStr.slice(0, 6);
+                        const width = baseStr.slice(6, 7);
+                        return `${model}${width}E${String(colorExp).padStart(3, '0')}`;
+                    }
+                }
+            }
+
+            const mShort = s.match(/^(\d{6})([124]E)(\d{1,2})$/i);
+            if (mShort) {
+                return `${mShort[1]}${mShort[2]}${mShort[3].padStart(3, '0')}`;
+            }
+
+            return s;
+        }
+
+        function formatSku(s) {
+            if (!s) return '';
+            let trimmed = restoreCorruptedSku(cleanVal(s));
+            if (trimmed.includes('-')) return trimmed;
+            if (/^[A-Z0-9]{6}[0-9]{3}$/.test(trimmed)) {
+                return trimmed.slice(0, 6) + '-' + trimmed.slice(6);
+            }
+            return trimmed;
+        }
+
+        function cleanSku(s) {
+            return formatSku(cleanVal(s));
+        }
+
+        function cleanKey(k) {
+            return cleanVal(k);
+        }
+
+        function getSkuKeyAliases(sku) {
+            if (!sku) return [];
+            const raw = cleanVal(sku);
+            const formatted = formatSku(raw);
+            const set = new Set();
+            [
+                toSafeFirebaseKey(formatted),
+                toSafeFirebaseKey(raw),
+                formatted,
+                raw,
+                formatted.replace(/[-/]/g, ''),
+                raw.replace(/[-/]/g, '')
+            ].forEach(k => {
+                if (k) set.add(k);
+            });
+            return Array.from(set);
+        }
+
+        function getSinsaTotalStock(sku) {
+            if (!sku) return 0;
+            const formatted = formatSku(sku);
+            if (sinsaStockBySkuMap[sku] !== undefined) return sinsaStockBySkuMap[sku];
+            if (sinsaStockBySkuMap[formatted] !== undefined) return sinsaStockBySkuMap[formatted];
+            return 0;
+        }
+
+        function getItemDpStatus(sku) {
+            if (!sku) return 'NONE';
+            const formatted = formatSku(sku);
+            const primaryKey = toSafeFirebaseKey(formatted);
+
+            // 방금 저장한 품목은 5초간 로컬 우선 보호
+            const pending = pendingDpWrites[primaryKey];
+            if (pending) {
+                if (Date.now() - pending.ts < 5000) return pending.status;
+                delete pendingDpWrites[primaryKey];
+            }
+
+            if (isInventoryLoaded && getSinsaTotalStock(sku) <= 0) return 'NONE';
+
+            if (dpMap[primaryKey] !== undefined) return normalizeDpValue(dpMap[primaryKey]);
+            const aliases = getSkuKeyAliases(sku);
+            for (const k of aliases) {
+                if (dpMap[k] !== undefined) return normalizeDpValue(dpMap[k]);
+            }
+            return 'NONE';
+        }
+
+        function getItemLocation(sku) {
+            if (!sku) return '';
+            const formatted = formatSku(sku);
+            const primaryKey = toSafeFirebaseKey(formatted);
+
+            // 방금 저장한 품목은 5초간 로컬 우선 보호
+            const pending = pendingLocWrites[primaryKey];
+            if (pending) {
+                if (Date.now() - pending.ts < 5000) return pending.val;
+                delete pendingLocWrites[primaryKey];
+            }
+
+            if (isInventoryLoaded && getSinsaTotalStock(sku) <= 0) return '';
+
+            if (locationMap[primaryKey]) return String(locationMap[primaryKey]);
+            const aliases = getSkuKeyAliases(sku);
+            for (const k of aliases) {
+                if (locationMap[k]) return String(locationMap[k]);
+            }
+            return '';
+        }
+
+        function getEslRepCode(sku) {
+            if (!sku) return '';
+            const aliases = getSkuKeyAliases(sku);
+            for (const k of aliases) {
+                if (eslRepCodeMap[k]) return eslRepCodeMap[k];
+            }
+            return '';
+        }
+
+        function getResolvedImageUrl(sku, csvImgUrl) {
+            if (sku) {
+                const aliases = getSkuKeyAliases(sku);
+                for (const k of aliases) {
+                    if (customImageMap[k]) return { url: customImageMap[k], source: 'custom' };
+                }
+            }
+            if (csvImgUrl && /^https?:\/\//i.test(String(csvImgUrl).trim())) {
+                return { url: String(csvImgUrl).trim(), source: 'csv' };
+            }
+            if (sku) {
+                const aliases = getSkuKeyAliases(sku);
+                for (const k of aliases) {
+                    if (autoImageMap[k]) return { url: autoImageMap[k], source: 'auto' };
+                }
+            }
+            return { url: '', source: '' };
+        }
+
+        // 신사점 현재고가 0(또는 목록에서 소진)인 품목의 DP/적재 위치 자동 리셋 (최초 1회)
+        function cleanupZeroStockSinsaItems() {
+            if (hasRunZeroStockCleanup || isDemoMode) return;
+            if (!isInventoryLoaded || !isDpLoaded || !isLocationLoaded || rawInventory.length === 0) return;
+
+            const activeSinsaSkuKeys = new Set();
+            Object.keys(sinsaStockBySkuMap).forEach(sku => {
+                if ((sinsaStockBySkuMap[sku] || 0) > 0) {
+                    getSkuKeyAliases(sku).forEach(k => activeSinsaSkuKeys.add(k));
+                }
+            });
+
+            // 안전장치: 신사점 재고가 1건도 없으면(CSV 오류 등) DB 초기화 중단
+            if (activeSinsaSkuKeys.size === 0) return;
+            hasRunZeroStockCleanup = true;
+
+            const isKeyActiveInSinsa = (rawKey) => {
+                if (!rawKey) return false;
+                const aliases = getSkuKeyAliases(rawKey);
+                return aliases.some(k => activeSinsaSkuKeys.has(k));
+            };
+
+            const collectStalePaths = (rawObj, isNonEmptyFn) => {
+                const stale = {};
+                const walk = (obj, prefix) => {
+                    if (!obj || typeof obj !== 'object') return;
+                    for (const k in obj) {
+                        if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+                        const val = obj[k];
+                        const fullPath = prefix ? `${prefix}/${k}` : k;
+                        if (val !== null && typeof val === 'object') {
+                            walk(val, fullPath);
+                        } else if (isNonEmptyFn(val) && !isKeyActiveInSinsa(fullPath)) {
+                            stale[fullPath] = null;
+                        }
+                    }
+                };
+                walk(rawObj, '');
+                return stale;
+            };
+
+            const dpUpdates = collectStalePaths(rawDpFirebaseVal, (v) => normalizeDpValue(v) !== 'NONE');
+            const locUpdates = collectStalePaths(rawLocationFirebaseVal, (v) => String(v || '').trim() !== '');
+
+            const dpCount = Object.keys(dpUpdates).length;
+            const locCount = Object.keys(locUpdates).length;
+
+            if (isFirebaseActive && db) {
+                if (dpCount > 0) {
+                    saveFirebaseNodeReliable('rcmt_dp_status', dpUpdates).catch(() => {});
+                }
+                if (locCount > 0) {
+                    saveFirebaseNodeReliable('rcmt_location', locUpdates).catch(() => {});
+                }
+            }
+
+            if (dpCount > 0 || locCount > 0) {
+                showToast(`신사점 재고 소진 품목 자동 리셋 (DP ${dpCount}건 / 위치 ${locCount}건)`);
+            }
+        }
+
+        // ==========================================
         // 4. DP / 쇼룸 / 미진열 및 적재 위치 업데이트 (모바일 안정화 + 레거시 키 완전 정리)
         // ==========================================
         async function updateDpStatus(sku, newStatus, event) {
